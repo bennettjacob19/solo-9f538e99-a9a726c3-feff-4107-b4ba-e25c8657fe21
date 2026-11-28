@@ -8,10 +8,14 @@
 * 驱动两个 worker 执行：按专家成批实算、加权求和，逐 token 交付；
 * 可模拟一次换入失败：照计次数、保留原驻留与已有结果，按剩余额度只重排
   未交付项；
-* 每个妥投输出立即可查，带逐分量误差界与批次用量；无解标明未完成。
+* 每个妥投输出立即可查，带逐分量误差界与批次用量；无解标明未完成；
+* 单卡装不下单个专家时，可把该专家按整行/整列切两片、两卡各装一片实算，
+  由归属卡合并；可模拟一卡装片失败（整批不开始实算）；分片送算与普通开批、
+  会话重置互斥，已有普通批次结果仍可查。
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Optional
 
@@ -23,8 +27,15 @@ from .models import (
     BatchRequest,
     OpenBatchRequest,
     SessionRequest,
+    ShardOpenRequest,
 )
 from .planner import Action, PlanResult, plan_full, plan_partial, CARD_A, CARD_B
+from .shard_planner import (
+    OTHER,
+    original_output,
+    plan_shard_split,
+    shard_input_vector,
+)
 
 WORKER_URL = {
     "A": os.environ.get("WORKER_A_URL", "http://worker-a:8000"),
@@ -46,6 +57,9 @@ app = FastAPI(
 # --------------------------------------------------------------------------- #
 class BatchState:
     def __init__(self) -> None:
+        # 批次互斥：普通开批 / 会话重置 / 分片送算三者不得交错
+        self.lock = asyncio.Lock()
+        self.shard: Optional[dict] = None
         self.reset_session(0, 1)
 
     def reset_session(self, expert_a: int, expert_b: int) -> None:
@@ -67,6 +81,7 @@ class BatchState:
         self.compute_batches: list[dict] = []
         self.last_plan: Optional[PlanResult] = None
         self.replan_count = 0
+        self.shard = None
 
 
 STATE = BatchState()
@@ -108,6 +123,62 @@ async def worker_reset(card: str) -> None:
             await client.post(f"{WORKER_URL[card]}/reset")
     except httpx.HTTPError:
         # 离线测试场景下 worker 不可用时不阻断网关状态重置
+        pass
+
+
+async def worker_shard_load(card: str, expert_id: int, kind: str,
+                            indices: list[int], simulate_failure: bool) -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.post(
+            f"{WORKER_URL[card]}/shard/load",
+            json={"expert_id": expert_id, "kind": kind, "indices": indices,
+                  "simulate_failure": simulate_failure},
+        )
+    if resp.status_code != 200:
+        raise HTTPException(resp.status_code, resp.text)
+    return resp.json()
+
+
+async def worker_shard_compute(card: str, items: list[tuple[str, list[float]]]
+                               ) -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.post(
+            f"{WORKER_URL[card]}/shard/compute",
+            json={
+                "token_ids": [t for t, _ in items],
+                "vectors": [v for _, v in items],
+            },
+        )
+    if resp.status_code != 200:
+        raise HTTPException(resp.status_code, resp.text)
+    return resp.json()
+
+
+async def worker_shard_merge(card: str, kind: str,
+                             indices_other: list[int],
+                             items: list[tuple[str, list[float], list[float]]]
+                             ) -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.post(
+            f"{WORKER_URL[card]}/shard/merge",
+            json={
+                "token_ids": [t for t, _, _ in items],
+                "kind": kind,
+                "indices_other": indices_other,
+                "vectors": [v for _, v, _ in items],
+                "partials_from_other": [p for _, _, p in items],
+            },
+        )
+    if resp.status_code != 200:
+        raise HTTPException(resp.status_code, resp.text)
+    return resp.json()
+
+
+async def worker_shard_unload(card: str) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(f"{WORKER_URL[card]}/shard/unload")
+    except httpx.HTTPError:
         pass
 
 
@@ -420,9 +491,12 @@ async def _replan_after_failure(undelivered_set: set[str]) -> None:
 @app.post("/session")
 async def create_session(body: SessionRequest) -> dict:
     """指定初始驻留并重置全部状态（含两个 worker 进程）。"""
-    await worker_reset("A")
-    await worker_reset("B")
-    STATE.reset_session(body.card_a_expert, body.card_b_expert)
+    if STATE.lock.locked():
+        raise HTTPException(409, "分片送算或开批进行中，请稍后重试")
+    async with STATE.lock:
+        await worker_reset("A")
+        await worker_reset("B")
+        STATE.reset_session(body.card_a_expert, body.card_b_expert)
     return {
         "status": "ok",
         "initial_residency": STATE.initial_residency,
@@ -447,48 +521,287 @@ def dry_run(body: BatchRequest) -> dict:
 @app.post("/batch/open")
 async def open_batch(body: OpenBatchRequest) -> dict:
     """开批：双限内能交齐才执行；否则 409 标明未完成，不动 worker。"""
-    payloads = [t.model_dump() for t in body.tokens]
-    plan = plan_full(payloads, STATE.initial_residency,
-                     body.swap_limit, body.cross_limit)
-    if not plan.feasible:
-        # 同时给出部分最优解，说明最多能交付多少
-        partial = plan_partial(payloads, STATE.initial_residency,
-                               body.swap_limit, body.cross_limit)
-        STATE.status = "infeasible"
-        STATE.last_plan = partial
-        STATE.plan_log = [{"stage": "open_rejected", **_serialise_plan(partial)}]
-        raise HTTPException(409, detail={
-            "message": "双限内无法交齐全部 token，不开批",
-            "best_partial": _serialise_plan(partial),
-        })
+    if STATE.lock.locked():
+        raise HTTPException(409, "分片送算或开批进行中，请稍后重试")
+    async with STATE.lock:
+        payloads = [t.model_dump() for t in body.tokens]
+        plan = plan_full(payloads, STATE.initial_residency,
+                         body.swap_limit, body.cross_limit)
+        if not plan.feasible:
+            # 同时给出部分最优解，说明最多能交付多少
+            partial = plan_partial(payloads, STATE.initial_residency,
+                                   body.swap_limit, body.cross_limit)
+            STATE.status = "infeasible"
+            STATE.last_plan = partial
+            STATE.plan_log = [{"stage": "open_rejected",
+                               **_serialise_plan(partial)}]
+            raise HTTPException(409, detail={
+                "message": "双限内无法交齐全部 token，不开批",
+                "best_partial": _serialise_plan(partial),
+            })
 
-    STATE.reset_session(STATE.initial_residency["A"],
-                        STATE.initial_residency["B"])
-    STATE.tokens = {t.token_id: t.model_dump() for t in body.tokens}
-    STATE.order = [t.token_id for t in body.tokens]
-    STATE.results = {}
-    STATE.swap_limit = body.swap_limit
-    STATE.cross_limit = body.cross_limit
-    STATE.fail_swap_index = body.fail_swap_index
-    STATE.status = "running"
-    STATE.plan_log = [{"stage": "initial", **_serialise_plan(plan)}]
-    STATE.last_plan = plan
+        STATE.reset_session(STATE.initial_residency["A"],
+                            STATE.initial_residency["B"])
+        STATE.tokens = {t.token_id: t.model_dump() for t in body.tokens}
+        STATE.order = [t.token_id for t in body.tokens]
+        STATE.results = {}
+        STATE.swap_limit = body.swap_limit
+        STATE.cross_limit = body.cross_limit
+        STATE.fail_swap_index = body.fail_swap_index
+        STATE.status = "running"
+        STATE.plan_log = [{"stage": "initial", **_serialise_plan(plan)}]
+        STATE.last_plan = plan
 
-    # 新批次从初始驻留开始：同步重置两个 worker 进程
-    await worker_reset("A")
-    await worker_reset("B")
-    STATE.residency = dict(STATE.initial_residency)
+        # 新批次从初始驻留开始：同步重置两个 worker 进程
+        await worker_reset("A")
+        await worker_reset("B")
+        STATE.residency = dict(STATE.initial_residency)
 
-    await _execute(plan, list(STATE.order),
-                   fail_enabled=body.fail_swap_index is not None)
+        await _execute(plan, list(STATE.order),
+                       fail_enabled=body.fail_swap_index is not None)
 
-    if STATE.status == "running":
-        delivered = sum(
-            1 for t in STATE.order
-            if STATE.results.get(t, {}).get("status") == "delivered"
-        )
-        STATE.status = "delivered" if delivered == len(STATE.order) else "infeasible"
+        if STATE.status == "running":
+            delivered = sum(
+                1 for t in STATE.order
+                if STATE.results.get(t, {}).get("status") == "delivered"
+            )
+            STATE.status = ("delivered" if delivered == len(STATE.order)
+                            else "infeasible")
     return batch_status()
+
+
+@app.post("/batch/shard")
+async def open_shard_batch(body: ShardOpenRequest) -> dict:
+    """把一个现有专家按整行/整列切两片，两卡各装一片实算，归属卡合并。
+
+    * 容量或跨卡标量上限内找不到切法：409，不动 worker，两卡照旧；
+    * 可指定 ``fail_card`` 模拟一卡装片失败：整批不开始实算，两卡恢复原驻留；
+    * 与普通开批、会话重置互斥；不清理已有普通批次，结果仍可查。
+    """
+    if STATE.lock.locked():
+        raise HTTPException(409, "分片送算或开批进行中，请稍后重试")
+    async with STATE.lock:
+        return await _run_shard_batch(body)
+
+
+# --------------------------------------------------------------------------- #
+# 单专家分片实算
+# --------------------------------------------------------------------------- #
+def _shard_summary() -> Optional[dict]:
+    rec = STATE.shard
+    if rec is None:
+        return None
+    return {
+        "status": rec["status"],
+        "expert_id": rec["expert_id"],
+        "split": rec["split"],
+        "kind": rec["kind"],
+        "shards": rec["shards"],
+        "communication": rec["communication"],
+        "failed_card": rec.get("failed_card"),
+        "message": rec.get("message", ""),
+        "residency_before": rec.get("residency_before"),
+        "residency_after": rec.get("residency_after"),
+        "max_abs_error_vs_full_expert": rec.get(
+            "max_abs_error_vs_full_expert"),
+        "tokens": rec.get("tokens", []),
+    }
+
+
+async def _restore_residency(prev: dict[str, int]) -> None:
+    """卸载两卡分片并把驻留恢复为装载前的快照（幂等，尽力而为）。"""
+    await worker_shard_unload("A")
+    await worker_shard_unload("B")
+    STATE.residency = dict(prev)
+
+
+def _shard_failure(record: dict, status_code: int, status: str,
+                   message: str) -> None:
+    record.update({"status": status, "message": message})
+    raise HTTPException(status_code, detail=_shard_summary())
+
+
+async def _run_shard_batch(body: ShardOpenRequest) -> dict:
+    tokens = [t.model_dump() for t in body.tokens]
+    prev_residency = dict(STATE.residency)
+    plan = plan_shard_split(
+        body.expert_id, body.card_a_capacity, body.card_b_capacity,
+        body.scalar_limit, tokens, body.split,
+    )
+    record: dict = {
+        "status": "planned",
+        "expert_id": body.expert_id,
+        "split": body.split,
+        "kind": plan.kind,
+        "shards": {
+            CARD_A: plan.shard_a.as_dict() if plan.shard_a else None,
+            CARD_B: plan.shard_b.as_dict() if plan.shard_b else None,
+        },
+        "communication": {
+            "limit_scalars": body.scalar_limit,
+            "planned_total_scalars": plan.total_comm,
+            "planned_per_token": [c.as_dict() for c in plan.comm_per_token],
+            "actual_total_scalars": 0,
+            "actual_input_scalars": 0,
+            "actual_result_scalars": 0,
+            "actual_per_token": [],
+        },
+        "failed_card": None,
+        "message": plan.reason,
+        "residency_before": prev_residency,
+        "residency_after": prev_residency,
+        "max_abs_error_vs_full_expert": None,
+        "tokens": [],
+    }
+    STATE.shard = record
+
+    if not plan.feasible:
+        # 找不到切法：不动任何 worker，两卡照旧
+        record["status"] = "infeasible"
+        raise HTTPException(409, detail=_shard_summary())
+
+    assert plan.shard_a is not None and plan.shard_b is not None
+    specs = {CARD_A: plan.shard_a, CARD_B: plan.shard_b}
+
+    # 1) 装片：两卡各装自己的分片；任一失败则整批不开始实算并恢复驻留
+    loaded: list[str] = []
+    current: Optional[str] = None
+    try:
+        for card in (CARD_A, CARD_B):
+            current = card
+            spec = specs[card]
+            simulate = body.fail_card == card
+            await worker_shard_load(
+                card, body.expert_id, spec.kind, list(spec.indices), simulate)
+            loaded.append(card)
+    except Exception as exc:  # noqa: BLE001 - 任何装片错误都要回滚
+        await _restore_residency(prev_residency)
+        record["residency_after"] = dict(prev_residency)
+        record["failed_card"] = current
+        detail = getattr(exc, "detail", str(exc))
+        _shard_failure(
+            record, 503, "load_failed",
+            f"卡 {record['failed_card']} 装片失败，整批未开始实算：{detail}",
+        )
+
+    # 2) 两卡各自用本片权重实算
+    partials: dict[str, dict] = {}
+    actual = {CARD_A: {"input": 0, "result": 0, "per_token": {}},
+              CARD_B: {"input": 0, "result": 0, "per_token": {}}}
+    try:
+        for card in (CARD_A, CARD_B):
+            spec = specs[card]
+            items = [(t["token_id"], shard_input_vector(spec, t["vector"]))
+                     for t in tokens]
+            resp = await worker_shard_compute(card, items)
+            partials[card] = {row["token_id"]: row["partial"]
+                              for row in resp["outputs"]}
+            actual[card]["input"] += int(
+                resp.get("scalars_received",
+                         sum(len(v) for _, v in items)))
+            actual[card]["result"] += int(
+                resp.get("scalars_returned",
+                         sum(len(p) for p in partials[card].values())))
+            for tid, vec in items:
+                actual[card]["per_token"][tid] = len(vec)
+
+        # 3) 由归属卡合并：另一卡把部分结果送到 token 的归属卡
+        merged: dict[str, list[float]] = {}
+        actual_per_token: list[dict] = []
+        by_home: dict[str, list[tuple[str, list[float], list[float]]]] = {
+            CARD_A: [], CARD_B: []}
+        for t in tokens:
+            home = t["home_card"]
+            other = OTHER[home]
+            by_home[home].append(
+                (t["token_id"], shard_input_vector(specs[home], t["vector"]),
+                 partials[other][t["token_id"]])
+            )
+        for home, items in by_home.items():
+            if not items:
+                continue
+            other = OTHER[home]
+            resp = await worker_shard_merge(
+                home, plan.kind, list(specs[other].indices), items)
+            merged.update({row["token_id"]: row["output"]
+                           for row in resp["outputs"]})
+
+        # 4) 实际跨卡标量：送到非归属卡的输入 + 非归属卡回传的部分结果
+        actual_input = 0
+        actual_result = 0
+        for t in tokens:
+            home = t["home_card"]
+            other = OTHER[home]
+            input_scalars = actual[other]["per_token"][t["token_id"]]
+            result_scalars = len(partials[other][t["token_id"]])
+            total = input_scalars + result_scalars
+            actual_input += input_scalars
+            actual_result += result_scalars
+            actual_per_token.append({
+                "token_id": t["token_id"],
+                "home_card": home,
+                "compute_card": other,
+                "input_scalars": input_scalars,
+                "result_scalars": result_scalars,
+                "total_scalars": total,
+            })
+        total_actual = actual_input + actual_result
+        if total_actual > body.scalar_limit:
+            raise HTTPException(
+                500, f"实际跨卡标量 {total_actual} 超出规划上限")
+
+        # 5) 数值自检：与单卡整专家结果比较
+        max_err = 0.0
+        token_records = []
+        for t in tokens:
+            ref = original_output(body.expert_id, t["vector"])
+            got = merged[t["token_id"]]
+            err = max(abs(a - b) for a, b in zip(ref, got))
+            max_err = max(max_err, err)
+            token_records.append({
+                "token_id": t["token_id"],
+                "home_card": t["home_card"],
+                "status": "computed",
+                "output": got,
+                "reference_output": ref,
+                "max_abs_error": err,
+            })
+    except Exception as exc:  # noqa: BLE001 - 回滚驻留后再报告
+        record.update({
+            "status": "compute_failed",
+            "failed_card": None,
+            "message": f"分片实算失败：{getattr(exc, 'detail', exc)}",
+        })
+        # finally 中会卸载分片并恢复原驻留
+    finally:
+        # 6) 算完或失败后立即卸载分片并恢复原驻留
+        await _restore_residency(prev_residency)
+        record["residency_after"] = dict(prev_residency)
+
+    if record["status"] == "compute_failed":
+        raise HTTPException(502, detail=_shard_summary())
+
+    record["status"] = "completed"
+    record["tokens"] = token_records
+    record["max_abs_error_vs_full_expert"] = max_err
+    record["communication"].update({
+        "actual_total_scalars": total_actual,
+        "actual_input_scalars": actual_input,
+        "actual_result_scalars": actual_result,
+        "actual_per_token": actual_per_token,
+        # 分卡的实际收发标量合计（装片不算通信）
+        "per_card": {
+            card: {
+                "input_scalars": actual[card]["input"],
+                "result_scalars": actual[card]["result"],
+            } for card in (CARD_A, CARD_B)
+        },
+    })
+    record["message"] = (
+        f"{plan.reason}；实际跨卡 {total_actual} 标量，"
+        f"与整专家最大绝对误差 {max_err:.3e}"
+    )
+    return _shard_summary()
 
 
 @app.get("/batch")
@@ -509,8 +822,17 @@ def batch_status() -> dict:
         "failure": STATE.failure_record,
         "plan_log": STATE.plan_log,
         "execution_log": STATE.execution_log,
+        "shard": _shard_summary(),
         "tokens": [token_status(t) for t in STATE.order],
     }
+
+
+@app.get("/batch/shard")
+def shard_status() -> dict:
+    summary = _shard_summary()
+    if summary is None:
+        raise HTTPException(404, "尚无分片实算记录")
+    return summary
 
 
 @app.get("/tokens/{token_id}")

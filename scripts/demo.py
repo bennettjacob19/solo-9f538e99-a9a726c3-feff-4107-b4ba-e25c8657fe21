@@ -99,7 +99,75 @@ def main(base: str) -> None:
             pp(f"查询 {tid}", cli.get(f"/tokens/{tid}").json())
 
 
+def shard_demo(base: str) -> None:
+    """单专家行/列分片实算的真实三进程验证。"""
+    from app.shard_planner import plan_shard_split
+
+    tokens = [
+        {"token_id": "s1", "home_card": "A", "vector": [0.2, -0.4, 0.6, -0.8]},
+        {"token_id": "s2", "home_card": "B", "vector": [-0.1, 0.3, -0.5, 0.7]},
+    ]
+    with httpx.Client(base_url=base, timeout=30) as cli:
+        cli.post("/session", json={"card_a_expert": 0, "card_b_expert": 1})
+        for split in ("row", "column"):
+            plan = plan_shard_split(0, 100, 100, 100, tokens, split)
+            body = {
+                "expert_id": 0,
+                "card_a_capacity": 100,
+                "card_b_capacity": 100,
+                "scalar_limit": plan.total_comm + 5,
+                "split": split,
+                "tokens": tokens,
+            }
+            rec = cli.post("/batch/shard", json=body).json()
+            pp(f"分片实算（{split}）", {
+                "status": rec["status"],
+                "kind": rec["kind"],
+                "shards": rec["shards"],
+                "communication": {
+                    "planned": rec["communication"]["planned_total_scalars"],
+                    "actual": rec["communication"]["actual_total_scalars"],
+                },
+                "max_abs_error": rec["max_abs_error_vs_full_expert"],
+                "residency_after": rec["residency_after"],
+            })
+
+        # 装片失败：整批不开始实算，两卡恢复原驻留
+        body = {
+            "expert_id": 0,
+            "card_a_capacity": 100,
+            "card_b_capacity": 100,
+            "scalar_limit": 100,
+            "split": "row",
+            "fail_card": "B",
+            "tokens": tokens,
+        }
+        r = cli.post("/batch/shard", json=body)
+        pp("装片失败（期望 503，未开始实算）", {
+            "status_code": r.status_code,
+            "detail": {"status": r.json()["detail"]["status"],
+                       "failed_card": r.json()["detail"]["failed_card"],
+                       "residency_after": r.json()["detail"]["residency_after"]},
+        })
+        # 失败后普通开批照常
+        good = {"swap_limit": 0, "cross_limit": 2, "tokens": [
+            {"token_id": "n1", "home_card": "A",
+             "vector": [0.1, -0.2, 0.3, -0.4],
+             "experts": [0, 1], "coefficients": [0.5, 0.5],
+             "error_cap": 0.01}]}
+        st = cli.post("/batch/open", json=good).json()
+        pp("装片失败后普通开批", {"status": st["status"],
+                                "tokens": [t["token_id"] for t in st["tokens"]]})
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://localhost:8000")
-    main(ap.parse_args().base)
+    ap.add_argument("--shard-only", action="store_true",
+                    help="只跑分片实算与装片失败演练")
+    args = ap.parse_args()
+    if args.shard_only:
+        shard_demo(args.base)
+    else:
+        main(args.base)
+        shard_demo(args.base)
